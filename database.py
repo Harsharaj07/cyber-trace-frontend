@@ -1,7 +1,7 @@
 from motor.motor_asyncio import AsyncIOMotorClient
 import certifi
 
-MONGO_DETAILS = "mongodb+srv://harsharngh_db_user:i78OgDFhYgQVgcXd@harsha.eal3ecm.mongodb.net/?appName=Harsha"
+MONGO_DETAILS = "mongodb://localhost:27017/"
 
 client = AsyncIOMotorClient(
     MONGO_DETAILS,

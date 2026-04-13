@@ -1,16 +1,30 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from models import Transaction
 from database import transaction_collection
 import hashlib
 from datetime import datetime, timedelta
 from collections import Counter
 import math
-import random
 import urllib.request
 import json
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.application import MIMEApplication
+import base64
 
 app = FastAPI()
+
+# ---------------------------------------------------------
+# Models & Configuration
+# ---------------------------------------------------------
+class EmailAlert(BaseModel):
+    transaction_id: str
+    admin_email: str
+    pdf_base64: str
+    risk_score: str
 
 # Fake Threat Locations for the demo
 THREAT_ZONES = [
@@ -29,7 +43,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.post("/api/v1/transactions/")
+# ---------------------------------------------------------
+# API Routes
+# ---------------------------------------------------------
+
+@app.post("/api/v1/transactions")
 async def process_transaction(txn: Transaction):
     txn_data = txn.model_dump()
     
@@ -53,9 +71,8 @@ async def process_transaction(txn: Transaction):
         current_time = txn.timestamp
     
     txn_data['timestamp'] = current_time
-    await transaction_collection.insert_one(txn_data.copy())
 
-    # CYBERSECURITY LOGIC
+    # --- CYBERSECURITY LOGIC (Calculated BEFORE saving to DB) ---
     time_threshold = current_time - timedelta(minutes=15)
     
     sender_clean = txn.sender_account.strip()
@@ -86,8 +103,18 @@ async def process_transaction(txn: Transaction):
     ring_string = "->".join(fraud_ring) + str(txn.amount)
     secure_hash = hashlib.sha256(ring_string.encode()).hexdigest()
 
+    # Apply the AI decisions to the data
+    txn_data["status"] = status
+    txn_data["risk_score"] = f"{risk_score}%"
+    txn_data["secure_hash"] = secure_hash
+    txn_data["fraud_ring"] = fraud_ring
+
+    # --- NOW SAVE TO DATABASE ---
+    await transaction_collection.insert_one(txn_data)
+
     return {
         "transaction_id": txn.transaction_id,
+        "amount": txn.amount, 
         "status": status,
         "risk_score": f"{risk_score}%",
         "secure_hash": secure_hash,
@@ -99,7 +126,6 @@ async def process_transaction(txn: Transaction):
         "ip": txn_data["ip_address"]
     }
 
-# --- NEW FEATURE: Benford's Law Analysis ---
 @app.get("/api/v1/forensics/benford")
 async def check_benford():
     cursor = transaction_collection.find({}, {"amount": 1})
@@ -119,27 +145,60 @@ async def check_benford():
         "anomaly_detected": any(abs(actual.get(i, 0) - expected[i]) > 10 for i in range(1, 10))
     }
 
-# --- NEW FEATURE: Network Graph Data ---
+# --- NEW FEATURE: 3D Network Graph Data ---
+# --- NEW FEATURE: 3D Network Graph Data ---
 @app.get("/api/v1/network/graph")
 async def get_graph():
-    cursor = transaction_collection.find({}, {"sender_account": 1, "receiver_account": 1, "amount": 1})
-    txs = await cursor.to_list(length=1000)
+    # Fetch data
+    flagged_cursor = transaction_collection.find({"status": "FLAGGED"})
+    flagged_txs = await flagged_cursor.to_list(length=100)
     
-    nodes = set()
-    links = []
+    normal_cursor = transaction_collection.find({"status": "APPROVED"}).limit(2000)
+    normal_txs = await normal_cursor.to_list(length=2000)
     
-    for t in txs:
-        nodes.add(t["sender_account"])
-        nodes.add(t["receiver_account"])
-        links.append({
-            "source": t["sender_account"],
-            "target": t["receiver_account"],
-            "value": t["amount"]
-        })
+    nodes_dict = {}
+    links_dict = {}
     
+    # 1. Process normal transactions first (White/Cyan nodes)
+    for t in normal_txs:
+        sender = t["sender_account"]
+        receiver = t["receiver_account"]
+        
+        if sender not in nodes_dict:
+            nodes_dict[sender] = {"id": sender, "group": "normal", "val": 1}
+        if receiver not in nodes_dict:
+            nodes_dict[receiver] = {"id": receiver, "group": "normal", "val": 1}
+            
+        link_key = f"{sender}->{receiver}"
+        if link_key not in links_dict:
+            links_dict[link_key] = {"source": sender, "target": receiver, "isFraud": False, "amount": t["amount"]}
+
+    # 2. Process flagged transactions and OVERRIDE with Red
+    for t in flagged_txs:
+        ring = t.get("fraud_ring", [])
+        if not ring:
+            ring = [t["sender_account"], t["receiver_account"]]
+            
+        # Force all nodes in the chain to be RED
+        for node in ring:
+            nodes_dict[node] = {"id": node, "group": "fraud", "val": 2}
+            
+        # Force all links connecting the chain to be RED
+        for i in range(len(ring) - 1):
+            sender = ring[i]
+            receiver = ring[i+1]
+            link_key = f"{sender}->{receiver}"
+            
+            links_dict[link_key] = {
+                "source": sender,
+                "target": receiver,
+                "isFraud": True,
+                "amount": t["amount"]
+            }
+            
     return {
-        "nodes": [{"id": n, "name": n, "val": 1} for n in nodes],
-        "links": links
+        "nodes": list(nodes_dict.values()),
+        "links": list(links_dict.values())
     }
 
 @app.delete("/api/v1/database/purge")
@@ -149,3 +208,45 @@ async def purge_database():
         "status": "System Purged", 
         "deleted_count": result.deleted_count
     }
+
+@app.post("/api/v1/email-alert")
+async def send_email_alert(alert: EmailAlert):
+    # --- ENTERPRISE SMTP CONFIGURATION ---
+    SENDER_EMAIL = "harshavardhan.nghalli0123@gmail.com" 
+    APP_PASSWORD = "gyorzukjjlqdecli" # <-- REPLACE THIS if you revoked the old one!
+    
+    try:
+        # 1. Construct the Email
+        msg = MIMEMultipart()
+        msg['From'] = SENDER_EMAIL
+        msg['To'] = alert.admin_email
+        msg['Subject'] = f"🚨 CRITICAL FRAUD ALERT: {alert.transaction_id}"
+        
+        body = f"""
+        CYBER-TRACE AUTOMATED ALERT
+        
+        A highly suspicious transaction ({alert.transaction_id}) has been intercepted.
+        Risk Score: {alert.risk_score}
+        
+        The Blockchain Forensic PDF Report is attached to this email.
+        Please review immediately.
+        """
+        msg.attach(MIMEText(body, 'plain'))
+        
+        # 2. Attach the PDF
+        pdf_bytes = base64.b64decode(alert.pdf_base64)
+        pdf_attachment = MIMEApplication(pdf_bytes, _subtype="pdf")
+        pdf_attachment.add_header('Content-Disposition', 'attachment', filename=f"Incident_{alert.transaction_id}.pdf")
+        msg.attach(pdf_attachment)
+        
+        # 3. Send via Gmail SMTP Server
+        server = smtplib.SMTP('smtp.gmail.com', 587)
+        server.starttls()
+        server.login(SENDER_EMAIL, APP_PASSWORD)
+        server.send_message(msg)
+        server.quit()
+        
+        return {"status": "Alert Sent"}
+    except Exception as e:
+        print(f"SMTP Error: {e}")
+        return {"status": "Failed", "error": str(e)}
